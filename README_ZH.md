@@ -65,7 +65,7 @@ Git Graph 只在你的仓库里执行 `git`，只有点 Fetch / Push 时才联�
 ## 说明
 
 - 左栏的 Agent 是用 `hc run --no-parent` 启动的后台终端，带有 `mttnb.role=desk`、`mttnb.space`、`mttnb.tab`、`mttnb.agent` 标签，可以用 `hc ls` 查看。
-- 远程机器上的空间暂不支持在左栏启动 Agent。
+- 在已连接的远程 macOS 或 Linux 空间里，左栏会检查目标机器上已安装的 Agent，并通过该机器的 Herdr core 启动。
 - `mods/mttnb-tabs`、`mods/mttnb-agents`、`mods/mttnb-spaces`、`mods/mttnb-status` 和 `mods/mttnb-changes` 由 Herdr 自带的 `tabs`、`agents`、`spaces`、`workspace-status`、`changes` mod 克隆后修改而来。
 - 空间图标和分组保存在 Herdr 的共享状态里；选用的图片会复制到 `~/.config/herdr-app/data/mttnb-spaces/icons/`。
 - 图标来自 [Remix Icon](https://remixicon.com)（Apache-2.0）。

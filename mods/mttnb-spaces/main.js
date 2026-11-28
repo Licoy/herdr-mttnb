@@ -58,6 +58,15 @@ const FALLBACK = 60000;
 const URGENT = ["blocked", "done", "working"];
 const urgent = (statuses) => URGENT.find((s) => statuses.includes(s)) ?? null;
 
+// Core labels use bare IDs. The app prefixes remote IDs with the terminal's machine.
+function deskSpace(k) {
+  const id = k.labels["mttnb.space"];
+  if (!id) return null;
+  const prefix = k.address.slice(0, k.address.indexOf("/") + 1);
+  if (id.includes("/")) return prefix && id.startsWith(prefix) ? id : null;
+  return prefix + id;
+}
+
 // Include pane agents, Coding desks and their live descendants, once per address.
 function agentStatuses() {
   const list = agents();
@@ -67,7 +76,7 @@ function agentStatuses() {
   const byAddress = new Map(live.map((k) => [k.address, k]));
   const children = new Map();
   for (const k of live) {
-    if (k.labels?.["mttnb.role"] === "desk" && !spaceOf.has(k.address)) spaceOf.set(k.address, k.labels["mttnb.space"]);
+    if (k.labels?.["mttnb.role"] === "desk" && !spaceOf.has(k.address)) spaceOf.set(k.address, deskSpace(k));
     if (!children.has(k.parent)) children.set(k.parent, []);
     children.get(k.parent).push(k.address);
   }

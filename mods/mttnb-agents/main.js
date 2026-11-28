@@ -56,6 +56,14 @@ const kidStatus = (k, listed) => {
   return s === "error" ? "blocked" : s === "done" ? "idle" : s;
 };
 
+// Core labels use bare IDs. The app prefixes remote IDs with the terminal's machine.
+function deskLabelAddress(address, id) {
+  if (!id) return null;
+  const prefix = address.slice(0, address.indexOf("/") + 1);
+  if (id.includes("/")) return prefix && id.startsWith(prefix) ? id : null;
+  return prefix + id;
+}
+
 // mttnb desks (live terminals labelled mttnb.role=desk) that agents() doesn't list and
 // that no listed agent draws as a sub-agent: a row each, shaped like AgentInfo.
 function deskRows(list, all, spaceList, f) {
@@ -63,20 +71,25 @@ function deskRows(list, all, spaceList, f) {
   const spaceOf = new Map(spaceList.map((s) => [s.id, s]));
   return all
     .filter((k) => k.state === "live" && k.labels?.["mttnb.role"] === "desk" && !listed.has(k.address) && !listed.has(k.parent))
-    .map((k) => ({
-      address: k.address,
-      pane: null,
-      desk: true,
-      space: k.labels["mttnb.space"],
-      space_name: spaceOf.get(k.labels["mttnb.space"])?.name ?? "",
-      tab: k.labels["mttnb.tab"] ?? null,
-      status: kidStatus(k, new Map()),
-      app: k.report?.app ?? null,
-      program: k.program,
-      title: clean(k.title),
-      seq: k.status_ms ?? 0,
-      focused: f?.agent === k.address || f?.terminal === k.address,
-    }));
+    .map((k) => {
+      const spaceId = deskLabelAddress(k.address, k.labels["mttnb.space"]);
+      const space = spaceOf.get(spaceId);
+      const tab = deskLabelAddress(k.address, k.labels["mttnb.tab"] ?? space?.tabs?.[0]?.id);
+      return {
+        address: k.address,
+        pane: null,
+        desk: true,
+        space: spaceId,
+        space_name: space?.name ?? "",
+        tab,
+        status: kidStatus(k, new Map()),
+        app: k.report?.app ?? null,
+        program: k.program,
+        title: clean(k.title),
+        seq: k.status_ms ?? 0,
+        focused: f?.agent === k.address || f?.terminal === k.address,
+      };
+    });
 }
 
 // agents() with the desks, in spaces() order; within a space the desk comes first.
@@ -310,9 +323,10 @@ export default class Agents extends View {
     // A row reads "space \u00b7 detail": the detail is a tab someone named or the
     // agent's own title, never an automatic tab number unless two rows would
     // otherwise read the same.
-    const tabs = spaces().flatMap(s => s.tabs);
+    const tabs = sps.flatMap(s => s.tabs);
     const label = (a) => {
       const tab = tabs.find(tab => tab.id === a.tab);
+      if (a.desk && a.title && a.address.includes("/") && /^\d+$/.test(tab?.name)) return a.title;
       return tab ? title(tab, lead(tab)) : a.title || a.program?.name || "";
     };
     const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));

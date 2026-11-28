@@ -5,6 +5,8 @@ import vm from "node:vm";
 
 const source = readFileSync(new URL("../mods/mttnb-spaces/main.js", import.meta.url), "utf8")
   .replace(/^import .*;\n/gm, "").replace("export default class", "class");
+const agentsSource = readFileSync(new URL("../mods/mttnb-agents/main.js", import.meta.url), "utf8")
+  .replace(/^import .*;\n/gm, "").replace("export default class", "class");
 
 function element(kind = "div") {
   const data = { kind, nodes: [], attrs: {} };
@@ -29,8 +31,8 @@ function load(list = [], all = []) {
 }
 
 const terminal = (address, status, extra = {}) => ({ address, status, state: "live", ...extra });
-const desk = (address, space, status, extra = {}) => terminal(address, status, {
-  labels: { "mttnb.role": "desk", "mttnb.space": space }, ...extra,
+const desk = (address, space, status, { tab, ...extra } = {}) => terminal(address, status, {
+  labels: { "mttnb.role": "desk", "mttnb.space": space, "mttnb.tab": tab }, ...extra,
 });
 const plain = value => JSON.parse(JSON.stringify(value));
 const flatten = node => typeof node === "string" ? [node] : [node, ...node.nodes.flatMap(flatten)];
@@ -66,6 +68,64 @@ test("counts live agents by space, including desks and descendants, without dupl
   const moved = plain(mod.agentStatuses());
   assert.equal(mod.agentBadge(moved.a).count, 2);
   assert.equal(moved.b.filter(status => status === "working").length, 2);
+});
+
+test("desk badges use the terminal's machine when core space IDs overlap", () => {
+  const { agentStatuses } = load([], [
+    desk("t1", "sp1", "idle"),
+    desk("mini/t1", "sp1", "working"),
+    desk("mini/t2", "mini/sp1", "idle"),
+    terminal("mini/t3", "working", { parent: "mini/t1" }),
+    desk("server/t1", "sp1", "error"),
+    desk("server/t2", "mini/sp1", "blocked"),
+  ]);
+  assert.deepEqual(plain(agentStatuses()), {
+    sp1: ["idle"], "mini/sp1": ["working", "idle", "working"], "server/sp1": ["blocked"],
+  });
+});
+
+test("remote desk rows show their space and tab and open the machine-qualified terminal", () => {
+  const spaces = [
+    { id: "sp1", name: "Local project", tabs: [{ id: "tb1", name: "Local tab" }] },
+    { id: "mini/sp1", name: "Remote project", tabs: [
+      { id: "mini/tb1", name: "Remote tab" }, { id: "mini/tb2", name: "2" },
+    ] },
+  ];
+  const all = [
+    desk("mini/t1", "sp1", "working", { tab: "tb1" }),
+    desk("mini/t2", "mini/sp1", "idle"),
+    desk("mini/t3", "sp1", "working", { tab: "mini/tb2", title: "Review the diff" }),
+    desk("mini/t4", "sp1", "working", { tab: "tb2", title: "Run the tests" }),
+    desk("server/t1", "mini/sp1", "idle", { title: "Different machine" }),
+  ];
+  const commands = [];
+  let sort = "grouped";
+  const Agents = vm.runInNewContext(`${agentsSource}\n;Agents`, {
+    View: class {}, agents: () => [], terminals: () => all, spaces: () => spaces, panes: () => [],
+    div: () => element(), h_flex: () => element(), v_flex: () => element(), svg: element,
+    theme: () => ({}), focused: () => null, props: () => null, layout: () => null,
+    shared: (key) => key === "agents.sort" ? sort : null, run: (command) => commands.push(command),
+    setAgentOrder: () => {}, localStorage: { getItem: () => null, setItem: () => {} },
+  });
+  const view = new Agents();
+  view.init(null, { timer: { every: () => {} } });
+  let nodes = flatten(view.render());
+  const byId = (id) => nodes.find((node) => node.attrs?.id?.[0] === id);
+  assert.ok(flatten(byId("sp-mini/sp1")).includes("Remote project"));
+  assert.equal(byId("sp-sp1"), undefined);
+  assert.ok(flatten(byId("ag-mini/t1")).includes("Remote tab"));
+  assert.ok(flatten(byId("ag-mini/t2")).includes("Remote tab"));
+  assert.ok(flatten(byId("ag-mini/t3")).includes("Review the diff"));
+  assert.ok(flatten(byId("ag-mini/t4")).includes("Run the tests"));
+  assert.ok(flatten(byId("ag-server/t1")).includes("Different machine"));
+  byId("ag-mini/t1").attrs.on_click[0]();
+  assert.deepEqual(commands, ["mttnb-desk.agent:mini/t1"]);
+
+  sort = "priority";
+  nodes = flatten(view.render());
+  assert.ok(flatten(byId("ag-mini/t3")).includes("Remote project"));
+  assert.ok(flatten(byId("ag-mini/t3")).includes("· Review the diff"));
+  assert.ok(flatten(byId("ag-mini/t4")).includes("· Run the tests"));
 });
 
 test("badge follows needs-you, working, idle priority and counts only that category", () => {

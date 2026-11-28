@@ -65,7 +65,7 @@ Active in the mttnb layout only.
 ## Notes
 
 - The column's agents are background terminals started with `hc run --no-parent`, labelled `mttnb.role=desk`, `mttnb.space`, `mttnb.tab` and `mttnb.agent`; `hc ls` lists them.
-- Starting agents in the column isn't supported yet for spaces on remote machines.
+- For spaces on a connected remote macOS or Linux machine, the picker checks which agents are installed there and starts them through that machine's Herdr core.
 - `mods/mttnb-tabs`, `mods/mttnb-agents`, `mods/mttnb-spaces`, `mods/mttnb-status` and `mods/mttnb-changes` are clones of Herdr's own `tabs`, `agents`, `spaces`, `workspace-status` and `changes` mods, modified.
 - Space icons and groups are kept in Herdr's shared state; pictures are copied to `~/.config/herdr-app/data/mttnb-spaces/icons/`.
 - Icons are from [Remix Icon](https://remixicon.com) (Apache-2.0).

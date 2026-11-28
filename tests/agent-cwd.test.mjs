@@ -22,10 +22,10 @@ function fixture(program = { shell: true }, cached) {
     panes: () => ps, spaces: () => [space], home: () => '/home',
     shared: key => state[key], setShared: (key, value) => { state[key] = value; },
     notify: value => calls.push(['notify', value]),
-    exec: async (command, args) => {
-      calls.push([command, args]);
-      if (command === 'hc') return { code: 0, stdout: JSON.stringify(args[0] === 'get' ? { pid: 123 } : { address: 'desk' }) };
-      if (args[1] === 'printf %s "$SHELL"') return { code: 0, stdout: '/bin/zsh' };
+    exec: async (command, args, options) => {
+      calls.push([command, args, options]);
+      if (command === 'hc') return { code: 0, stdout: JSON.stringify(args[0] === 'get' ? { pid: 123 } : { address: space.machine ? 'remote/desk' : 'desk' }) };
+      if (args[1].includes('"$SHELL"')) return { code: 0, stdout: options?.on ? '/bin/bash' : '/bin/zsh' };
       return { code: 0, stdout: root };
     },
     hc: async args => bindings.exec('hc', args),
@@ -60,6 +60,186 @@ test('tabs without a resolved terminal use their own space folder', () => {
   const desk = load('mttnb-desk', f.bindings, ['folderOf']);
   assert.equal(desk.folderOf({ space: f.space, tab: f.space.tabs[1] }), '/project');
   assert.equal(desk.folderOf({ space: f.space, tab: f.space.tabs[0] }), '/first-tab');
+});
+
+const testAgent = { installed: true, key: 'test', name: 'Test', run: ['test-agent'] };
+
+function remoteFixture() {
+  const f = fixture();
+  f.space.machine = 'remote';
+  f.space.id = 'remote/space';
+  f.space.tabs = [{ id: 'remote/tab' }, { id: 'remote/other' }];
+  f.ps[0] = { pane: 'remote/pane', terminal: 'remote/t1', tab: 'remote/tab', cwd: '/foreground' };
+  const local = { id: 'space', machine: null, tabs: [{ id: 'tab' }, { id: 'other' }] };
+  const spaces = [local, f.space];
+  const machines = [{ name: null, layout: 'ready' }, { name: 'remote', layout: 'ready' }];
+  const term = (address, space, tab) => ({ address, state: 'live', labels: { 'mttnb.role': 'desk', 'mttnb.space': space, 'mttnb.tab': tab } });
+  const terminals = [term('desk', 'space', 'tab'), term('remote/t7', 'space', 'tab'),
+    term('remote/t8', 'remote/space', 'remote/tab'), term('remote/t9', 'space'),
+    term('remote/t10', 'space', 'another/tab'), term('remote/t11', 'unknown'), term('remote/t12', 'space', 'unknown')];
+  let focus = { space: 'space', tab: 'tab' };
+  const stack = { id: 'desk-stack', active: 'picker', children: [{ id: 'picker' }] };
+  Object.assign(f.bindings, {
+    spaces: () => spaces, machines: () => machines, terminals: () => terminals,
+    focused: () => focus, layout: () => stack,
+    appHome: () => '/app-home', readTextFile: async () => JSON.stringify(stack), console,
+    run: (command, args) => f.calls.push([command, args]),
+  });
+  const mod = load('mttnb-desk', f.bindings, ['MttnbDesk', 'startDesk', 'desksOf', 'placeOfTerminal']);
+  const view = Object.assign(Object.create(mod.MttnbDesk.prototype), { lastDesk: new Map(), recent: new Map() });
+  return { ...f, ...mod, view, spaces, machines, terminals, stack, setFocus: value => { focus = value; }, place: { space: f.space, tab: f.space.tabs[0] } };
+}
+
+test('remote desk labels resolve on their own machine and the sidebar command selects and focuses there', async () => {
+  const f = remoteFixture();
+  assert.equal(f.placeOfTerminal('remote/t7').tab.id, 'remote/tab');
+  assert.equal(f.placeOfTerminal('remote/t8').tab.id, 'remote/tab');
+  assert.equal(f.placeOfTerminal('remote/t9').tab.id, 'remote/tab');
+  assert.equal(f.placeOfTerminal('remote/t10'), null);
+  assert.equal(f.desksOf('tab').length, 1);
+  assert.equal(f.desksOf('remote/tab').length, 3);
+  await f.view.command('agent:remote/t7');
+  assert.deepEqual(f.calls.map(([cmd, args]) => [cmd, args.id]), [['space.select', 'remote/space'], ['tab.select', 'remote/tab']]);
+  assert.equal(f.state['mttnb.desk.focus'], 'remote/t7');
+  f.stack.active = 'desk-remote/t7';
+  f.stack.children.push({ id: f.stack.active, content: { terminal: 'remote/t7' } });
+  f.setFocus({ space: 'remote/space', tab: 'remote/tab' });
+  f.view.sync(f.place);
+  assert.equal(f.calls.at(-1)[0], 'pane.focus');
+  assert.equal(f.calls.at(-1)[1].terminal, 'remote/t7');
+});
+
+test('remote orphans are ended only when their own layout is ready and their tab or space was seen', () => {
+  const f = remoteFixture();
+  const ready = f.machines[1];
+  f.view.endOrphans();
+  ready.layout = 'unavailable';
+  f.spaces.pop();
+  f.view.endOrphans();
+  assert.deepEqual(f.calls, []);
+  ready.layout = 'ready';
+  f.view.endOrphans();
+  assert.deepEqual(f.calls.map(([cmd, args]) => [cmd, args.terminal]),
+    [['terminal.kill', 'remote/t7'], ['terminal.kill', 'remote/t8'], ['terminal.kill', 'remote/t9']]);
+});
+
+test('remote launch queries its root folder and shell, then starts on that machine with core-local labels', async () => {
+  const f = remoteFixture();
+  f.setRoot('/remote-project');
+  await f.startDesk(f.place, testAgent);
+  const [get, cwd, shell, launch] = f.calls;
+  assert.deepEqual(Array.from(get[1]), ['get', 'remote/t1', '--json']);
+  assert.equal(get[2], undefined);
+  assert.equal(cwd[1].at(-1), '123');
+  assert.equal(cwd[2].on, 'remote');
+  assert.equal(shell[2].on, 'remote');
+  const argv = launch[1];
+  assert.equal(argv[argv.indexOf('--on') + 1], 'remote');
+  assert.equal(argv[argv.indexOf('--cwd') + 1], '/remote-project');
+  assert.ok(argv.includes('mttnb.space=space'));
+  assert.ok(argv.includes('mttnb.tab=tab'));
+  assert.ok(argv.includes('/bin/bash'));
+  assert.equal(f.state['mttnb.desk.chosen']['remote/tab'], 'remote/desk');
+});
+
+test('remote launch without a folder uses the machine default and reports shell lookup failure', async () => {
+  const f = remoteFixture();
+  f.ps.length = 0;
+  f.space.folder = '';
+  await f.startDesk(f.place, testAgent);
+  assert.equal(f.calls.at(-1)[1].includes('--cwd'), false);
+  f.calls.length = 0;
+  f.bindings.exec = async () => ({ code: 1, stdout: '', stderr: 'unknown remote shell' });
+  const mod = load('mttnb-desk', f.bindings, ['startDesk']);
+  await mod.startDesk(f.place, testAgent);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.calls[0][0], 'notify');
+  assert.match(f.calls[0][1].body, /unknown remote shell/);
+});
+
+function spawnQueue() {
+  const pending = [];
+  const cx = { spawn: task => pending.push(task(cx)), notify() {} };
+  return { cx, async flush() { await Promise.all(pending.splice(0)); } };
+}
+
+test('layout rewrites retain offline remote blocks and restore a dropped block after reconnect', async () => {
+  const f = remoteFixture();
+  const q = spawnQueue();
+  const address = 'remote/t7';
+  f.view.added = new Set([address]);
+  f.stack.children.push({ id: `desk-${address}`, content: { terminal: address } });
+  const remote = f.terminals.splice(1);
+  f.machines[1].layout = 'unavailable';
+  f.view.sync({ space: f.spaces[0], tab: f.spaces[0].tabs[0] }, q.cx);
+  await q.flush();
+  assert.equal(f.calls.at(-1)[0], 'layout.set');
+  assert.ok(f.calls.at(-1)[1].layout.children.some(c => c.content?.terminal === address));
+
+  f.stack.children.pop();
+  f.terminals.push(...remote);
+  f.machines[1].layout = 'ready';
+  f.setFocus({ space: 'remote/space', tab: 'remote/tab' });
+  f.view.sync(f.place, q.cx);
+  await q.flush();
+  assert.equal(f.calls.at(-1)[0], 'layout.set');
+  const stack = f.calls.at(-1)[1].layout;
+  assert.equal(stack.active, `desk-${address}`);
+  assert.ok(stack.children.some(c => c.content?.terminal === address));
+});
+
+function pickerHarness(f, requests, actions) {
+  const element = () => {
+    let id;
+    const el = new Proxy({}, { get: (_target, key) => (...args) => {
+      if (key === 'id') id = args[0];
+      if (key === 'when' && args[0]) args[1](el);
+      if (key === 'on_key_down' || key === 'on_click') actions.set(`${id}/${key}`, args[0]);
+      return el;
+    } });
+    return el;
+  };
+  const { MttnbDesk } = load('mttnb-desk', {
+    ...f.bindings, div: element, svg: element, h_flex: element, v_flex: element,
+    theme: () => ({}), window: () => ({}),
+    knownAgents: ({ on }) => new Promise(resolve => requests.push({ on, resolve })),
+  }, ['MttnbDesk']);
+  return Object.assign(Object.create(MttnbDesk.prototype), { agents: null });
+}
+
+test('picker availability follows the selected machine and stale hotkeys or replies cannot start an agent', async () => {
+  const f = remoteFixture();
+  const requests = [];
+  const actions = new Map();
+  const q = spawnQueue();
+  const picker = pickerHarness(f, requests, actions);
+  picker.renderPicker(q.cx);
+  requests[0].resolve([testAgent]);
+  await q.flush();
+  picker.renderPicker(q.cx);
+  const localHotkey = actions.get('picker/on_key_down');
+  const key = { key: '1', modifiers: {} };
+  picker.loadAgents(q.cx);
+  f.setFocus({ space: 'remote/space', tab: 'remote/tab' });
+  localHotkey(key, q.cx);
+  assert.deepEqual(f.calls, []);
+  picker.renderPicker(q.cx);
+  assert.deepEqual(requests.map(({ on }) => on), [null, null, 'remote']);
+  requests[1].resolve([testAgent]);
+  await setImmediate();
+  assert.equal(picker.agents, null);
+  picker.renderPicker(q.cx);
+  actions.get('picker/on_key_down')(key, q.cx);
+  assert.deepEqual(f.calls, []);
+  requests[2].resolve([{ ...testAgent, key: 'remote-agent', run: ['remote-agent'] }]);
+  await q.flush();
+  picker.renderPicker(q.cx);
+  actions.get('agent-remote-agent/on_click')({}, q.cx);
+  await q.flush();
+  const [command, args] = f.calls.at(-1);
+  assert.equal(command, 'hc');
+  assert.equal(args[args.indexOf('--on') + 1], 'remote');
+  assert.equal(args.at(-1), 'remote-agent');
 });
 
 function spacesFixture(f) {

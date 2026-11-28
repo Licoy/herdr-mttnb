@@ -69,7 +69,7 @@ The ANSI palettes are in the theme files.
   - Root: `theme {light: mttnb-light, dark: mttnb-dark}`, `titlebar: none`, `traffic_lights [12, 16]`, `background: canvas`, `terminal_padding [14, 12]`, 1px `border` divider, `preview: layouts/mttnb.svg`.
 - **`mods/mttnb-desk`**, three roles of one mod:
   - header: draws the header and, on every render, keeps `desk-stack` in step with the shown tab: adds a block for each of the tab's agents (rewriting the layout from the file with `layout.set`, keeping the live sizes, hidden and active from `layout()`), shows the chosen one with `layout.select`, focuses a new one once it shows (`pane.focus {terminal}`), ends agents whose tab is gone (`terminal.kill`). Every second (a `cx.timer`, as Herdr doesn't render the header while the window is in the back) it compares the desks' statuses and alerts for any turning blocked or done (`playSound`, `osascript` `display notification` through `exec`, `notify` with the action `mttnb-desk.agent:<terminal>`). Takes key commands with `nextCommand()`: `agent[:<terminal>]`, `new`, `next`, `prev`, `go-left`, `go-right`.
-  - picker: `knownAgents()` (refreshed every minute), starts an agent with `exec`: `hc run --bg --json --keep --no-parent --no-notify --cwd <folder> --label mttnb.role=desk --label mttnb.space=<space> --label mttnb.tab=<tab> --label mttnb.agent=<key> -- /usr/bin/env TERM=xterm-256color COLORTERM=truecolor $SHELL -l -i -c '"$@"' mttnb-desk <agent.run...>` (fish uses `$argv`).
+  - picker: refreshes `knownAgents({ on: machine })` every minute for the current tab's machine. It reads the terminal root process's current directory and the login shell on the target machine, then starts `hc run --bg --json --keep --no-parent --no-notify`, adding `--on <machine>` for a remote tab. The new terminal carries `mttnb.role`, `mttnb.space`, `mttnb.tab` and `mttnb.agent` labels. Space and tab labels use the IDs from the target core.
   - spare: draws nothing.
   - Shared state: `mttnb.desk.chosen` (`{tab id: terminal | "picker"}`), `mttnb.desk.focus`, `mttnb.desk.pick`.
   - Icons: Remix Icon `code-s-slash-line` (`code.svg`) and `add-line` (`add.svg`); it also uses the shipped `mods/pane/close.svg` and `mods/workspace-chrome/spinner.svg`.
@@ -88,8 +88,8 @@ The ANSI palettes are in the theme files.
 - Never write `layout()`'s tree back with `layout.set`: it is already folded. Rewrite from the layout file and copy only size, hidden and active from `layout()`, by id.
 - The agents need `--no-parent`: Herdr hangs up an agent's sub-agents when its pane closes, so an agent started under a pane's terminal dies with that pane.
 - `pane.focus` on a block that isn't shown yet fails with "no such pane": focus a new agent only once `desk-stack` shows its block.
-- Kill agents of closed tabs only for tabs seen earlier in this run, and only while the local machine's layout is `ready`: while the window loads, `spaces()` can be empty or partial.
-- Spaces on other machines: the column doesn't start agents there.
+- Kill agents of closed tabs only for tabs seen earlier in this run, and only while the terminal's machine reports its layout as `ready`. While loading or reconnecting, `spaces()` can be empty or partial.
+- Remote core labels use bare space and tab IDs. The Coding column, Agents list and Space badges match them using the machine in the terminal's address.
 - `image()` reads only under the Herdr home: copy a chosen picture there, under a new name each time (an old one stays cached by path).
 - A drag ends on mouse-up wherever it is: the list itself clears it, so a space dropped on empty space goes nowhere.
 - Space ids in groups and icons stay after a space closes (spaces on a machine that's away aren't listed meanwhile); they are simply not drawn.

@@ -37,11 +37,25 @@ function findNode(node, id) {
 
 const isDesk = (t) => t.state === "live" && t.labels?.["mttnb.role"] === "desk";
 
+function machineOf(address) {
+  const split = address.indexOf("/");
+  return split < 0 ? null : address.slice(0, split);
+}
+
+// Desk labels use the core's IDs, while the app prefixes IDs from remote machines.
+function deskId(t, label) {
+  const id = t.labels?.[`mttnb.${label}`];
+  if (!id) return null;
+  const machine = machineOf(t.address);
+  if (id.includes("/")) return machineOf(id) === machine ? id : null;
+  return machine ? `${machine}/${id}` : id;
+}
+
 // The tab a desk belongs to. Desks started before desks went by tab have only
 // mttnb.space: they belong to their space's first tab.
 function tabOfDesk(t) {
-  return t.labels?.["mttnb.tab"]
-    ?? spaces().find((s) => s.id === t.labels?.["mttnb.space"])?.tabs?.[0]?.id ?? null;
+  if (t.labels?.["mttnb.tab"] != null) return deskId(t, "tab");
+  return spaces().find((s) => s.id === deskId(t, "space"))?.tabs?.[0]?.id ?? null;
 }
 
 // A tab's live desk agents, oldest first.
@@ -91,15 +105,19 @@ function placeOfTerminal(address) {
 function folderOf(place) {
   const shells = shared("mttnb-spaces.shells") ?? {};
   const own = panes().filter((p) => p.tab === place.tab.id && p.terminal);
-  return own.map((p) => shells[p.pane]).find(Boolean) || place.space.folder || home();
+  return own.map((p) => shells[p.pane]).find(Boolean) || place.space.folder || (place.space.machine ? null : home());
 }
 
-const tildify = (path) => (path && path.startsWith(home()) ? `~${path.slice(home().length)}` : path ?? "");
+function shownFolder(place) {
+  const path = folderOf(place) ?? "~";
+  if (place.space.machine) return path;
+  return path.startsWith(home()) ? `~${path.slice(home().length)}` : path;
+}
 
 // A folder as the column shows it: ~ for home, /tmp for macOS's /private/tmp, and past
 // `max` characters its middle folders folded into "…" (~/dev/…/web/dashboard).
 function shortPath(path, max = 40) {
-  const p = tildify(path).replace(/^\/private(?=\/(tmp|var)(\/|$))/, "");
+  const p = path.replace(/^\/private(?=\/(tmp|var)(\/|$))/, "");
   if (p.length <= max) return p;
   const parts = p.split("/");
   const head = parts[0] === "" ? `/${parts[1]}` : parts[0];
@@ -118,7 +136,13 @@ function keyLabel(stroke) {
 }
 
 let loginShell = null;
-async function userShell() {
+async function userShell(machine) {
+  if (machine) {
+    const r = await exec("sh", ["-c", 'test -x "$SHELL" && printf %s "$SHELL"'], { on: machine });
+    const shell = r.stdout.trim();
+    if (r.code !== 0 || !shell.startsWith("/")) throw new Error(r.stderr || `Could not find the login shell on ${machine}`);
+    return shell;
+  }
   if (loginShell) return loginShell;
   try {
     const r = await exec("sh", ["-c", 'printf %s "$SHELL"']);
@@ -138,8 +162,8 @@ function systemNote(title, body) {
 // The agent runs in the person's interactive login shell, as Herdr's own + menu starts
 // agents: their PATH, version managers and shell functions all apply. The shell ends
 // with the agent, and its tab leaves the header.
-async function deskArgv(run) {
-  const sh = await userShell();
+async function deskArgv(run, machine) {
+  const sh = await userShell(machine);
   const wrap = /fish$/.test(sh) ? [sh, "-l", "-i", "-c", "$argv"] : [sh, "-l", "-i", "-c", '"$@"', "mttnb-desk"];
   return ["/usr/bin/env", "TERM=xterm-256color", "COLORTERM=truecolor", ...wrap, ...run];
 }
@@ -149,10 +173,7 @@ const starting = new Set(); // tab ids with an hc run in flight
 async function startDesk(place, agent) {
   if (!place || !agent?.installed || starting.has(place.tab.id)) return;
   const { space, tab } = place;
-  if (space.machine) {
-    notify({ title: "mttnb", body: "The Coding column only works for spaces on this computer for now.", level: "warning" });
-    return;
-  }
+  const on = space.machine ?? null;
   starting.add(tab.id);
   try {
     const pane = panes().find((p) => p.tab === tab.id && p.terminal);
@@ -161,23 +182,35 @@ async function startDesk(place, agent) {
       if (terminal.code !== 0) throw new Error(terminal.stderr || terminal.stdout);
       const { pid } = JSON.parse(terminal.stdout);
       if (!Number.isInteger(pid) || pid <= 0) throw new Error("Terminal has no live root process");
-      const cwd = await exec("sh", ["-c", `readlink "/proc/$1/cwd" 2>/dev/null || lsof -a -d cwd -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p'`, "sh", String(pid)]);
+      const cwd = await exec("sh", ["-c", `readlink "/proc/$1/cwd" 2>/dev/null || lsof -a -d cwd -p "$1" -Fn 2>/dev/null | sed -n 's/^n//p'`, "sh", String(pid)], on ? { on } : undefined);
       if (cwd.code !== 0 || !cwd.stdout.trim()) throw new Error(cwd.stderr || "Could not read terminal root folder");
       setShared("mttnb-spaces.shells", { ...(shared("mttnb-spaces.shells") ?? {}), [pane.pane]: cwd.stdout.trim() });
     }
+    const folder = folderOf(place);
+    const prefix = on ? `${on}/` : "";
     const r = await exec("hc", ["run", "--bg", "--json", "--keep", "--no-parent", "--no-notify",
-      "--cwd", folderOf(place),
-      "--label", "mttnb.role=desk", "--label", `mttnb.space=${space.id}`, "--label", `mttnb.tab=${tab.id}`,
+      ...(on ? ["--on", on] : []), ...(folder ? ["--cwd", folder] : []),
+      "--label", "mttnb.role=desk", "--label", `mttnb.space=${space.id.slice(prefix.length)}`, "--label", `mttnb.tab=${tab.id.slice(prefix.length)}`,
       "--label", `mttnb.agent=${agent.key}`,
-      "--", ...(await deskArgv(agent.run))]);
+      "--", ...(await deskArgv(agent.run, on))]);
     if (r.code !== 0) throw new Error(r.stderr || r.stdout);
     const address = JSON.parse(r.stdout).address;
-    if (address) { choose(tab.id, address); setShared(FOCUS, address); }
+    if (!address || machineOf(address) !== on) throw new Error("hc did not return a terminal on the requested machine");
+    choose(tab.id, address);
+    setShared(FOCUS, address);
   } catch (e) {
     notify({ title: `mttnb: ${agent.name} didn't start`, body: String(e?.message ?? e), level: "error" });
   } finally {
     starting.delete(tab.id);
   }
+}
+
+const readyMachines = () => new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name));
+
+function endedBlock(block, live, ready) {
+  if (!block.id.startsWith("desk-")) return false;
+  const address = block.content?.terminal;
+  return !address || (ready.has(machineOf(address)) && !live.has(address));
 }
 
 function programIcon(p, size, t) {
@@ -217,9 +250,23 @@ export default class MttnbDesk extends View {
     });
   }
 
-  loadAgents(cx) {
+  loadAgents(cx, machine = shownPlace()?.space.machine ?? null) {
+    if (this.agentRequest?.machine !== machine) {
+      this.agents = null;
+      this.failed = false;
+    }
+    const request = this.agentRequest = { machine };
     cx.spawn(async (cx) => {
-      try { this.agents = await knownAgents(); this.failed = false; } catch { this.failed = true; }
+      try {
+        const list = await knownAgents({ on: machine });
+        if (this.agentRequest !== request) return;
+        this.agents = list;
+        this.failed = false;
+      } catch (e) {
+        if (this.agentRequest !== request) return;
+        this.agents = null;
+        this.failed = String(e?.message ?? e);
+      }
       cx.notify();
     });
   }
@@ -321,22 +368,26 @@ export default class MttnbDesk extends View {
     if (f?.pane) this.recent.set(f.tab, f.pane);
     if (desk) this.lastDesk.set(place.tab.id, desk.address);
     this.deskFocused = Boolean(desk && !f?.pane && f?.terminal === desk.address);
-    this.endOrphans();
     const stack = findNode(layout(), "desk-stack");
     if (!stack) return { desks, desk }; // a layout without the desk column: nothing to keep in step
+    const ready = readyMachines();
+    this.endOrphans(ready);
     this.added ??= new Set();
     const kids = stack.children ?? [];
     const has = (bid) => kids.some((c) => c.id === bid);
     const live = new Set(terminals().filter((t) => t.state === "live").map((t) => t.address));
-    const ended = (c) => c.id.startsWith("desk-") && !live.has(c.content?.terminal);
-    const missing = desks.filter((d) => !has(`desk-${d.address}`) && !this.added.has(`desk-${d.address}`));
+    for (const address of this.added) {
+      if (!live.has(address) || !ready.has(machineOf(address))) this.added.delete(address);
+    }
+    const missing = place.space.machine && !ready.has(place.space.machine) ? []
+      : desks.filter((d) => !has(`desk-${d.address}`) && !this.added.has(d.address));
     const id = desk ? `desk-${desk.address}` : null;
     const want = id && (has(id) || missing.includes(desk)) ? id : "picker";
-    if ((missing.length || kids.some(ended)) && cx && !this.writing) {
-      for (const d of missing) this.added.add(`desk-${d.address}`);
+    if ((missing.length || kids.some((c) => endedBlock(c, live, ready))) && cx && !this.writing) {
+      for (const d of missing) this.added.add(d.address);
       this.writing = true;
       cx.spawn(async (cx) => {
-        try { await this.rewrite(missing, want, live); }
+        try { await this.rewrite(missing, want); }
         catch (e) { console.log(`mttnb-desk: layout not updated: ${e}`); }
         this.writing = false;
         cx.notify();
@@ -356,10 +407,10 @@ export default class MttnbDesk extends View {
   // layout(): layout() folds a column with one child into that child, and writing it back
   // would lose the `panel` column the tab bar's Files/Changes/Graph buttons show and hide.
   // Sizes, stack choices and shown/hidden come from layout(), so clicks aren't undone.
-  async rewrite(missing, want, live) {
+  async rewrite(missing, want) {
     const name = shared("layout");
     const text = await readTextFile(`${appHome()}/layouts/${name}.json`);
-    if (!text) return;
+    if (!text || shared("layout") !== name) return;
     const tree = JSON.parse(text);
     const now = layout();
     (function keep(node) {
@@ -372,8 +423,11 @@ export default class MttnbDesk extends View {
     })(tree);
     const stack = findNode(tree, "desk-stack");
     if (!stack) return;
-    stack.children = (stack.children ?? []).filter((c) => !c.id.startsWith("desk-") || live.has(c.content?.terminal));
+    const ready = readyMachines();
+    const live = new Set(terminals().filter((t) => t.state === "live").map((t) => t.address));
+    stack.children = (stack.children ?? []).filter((c) => !endedBlock(c, live, ready));
     for (const d of missing) {
+      if (!live.has(d.address) || (machineOf(d.address) && !ready.has(machineOf(d.address)))) continue;
       const id = `desk-${d.address}`;
       if (!stack.children.some((c) => c.id === id)) {
         stack.children.push({ id, type: "block", content: { terminal: d.address }, padding: [6, 6] });
@@ -420,19 +474,17 @@ export default class MttnbDesk extends View {
     for (const a of this.statuses.keys()) if (!live.has(a)) this.statuses.delete(a);
   }
 
-  // A desk whose tab was closed ends with it. Only tabs this copy has seen go: while the
-  // layout loads, spaces() can be empty or partial.
-  endOrphans() {
-    if (machines().find((m) => m.name === null)?.layout !== "ready") return;
-    const tabs = new Set(spaces().flatMap((s) => s.tabs.map((x) => x.id)));
+  // A desk whose tab was closed ends with it. Check only layouts that are ready and IDs
+  // this copy saw there: a loading or disconnected machine can have a partial list.
+  endOrphans(ready = readyMachines()) {
+    const current = spaces().filter((s) => ready.has(s.machine ?? null));
+    const owners = new Set(current.flatMap((s) => [s.id, ...s.tabs.map((t) => t.id)]));
     this.seen ??= new Set();
-    for (const i of tabs) this.seen.add(i);
+    for (const id of owners) this.seen.add(id);
     for (const t of terminals()) {
-      if (!isDesk(t)) continue;
-      const tab = t.labels?.["mttnb.tab"] ?? null;
-      const sp = t.labels?.["mttnb.space"];
-      const gone = tab ? this.seen.has(tab) && !tabs.has(tab) : this.seen.size > 0 && !spaces().some((s) => s.id === sp);
-      if (gone) run("terminal.kill", { terminal: t.address });
+      if (!isDesk(t) || !ready.has(machineOf(t.address))) continue;
+      const id = deskId(t, t.labels?.["mttnb.tab"] != null ? "tab" : "space");
+      if (id && this.seen.has(id) && !owners.has(id)) run("terminal.kill", { terminal: t.address });
     }
   }
 
@@ -452,7 +504,7 @@ export default class MttnbDesk extends View {
         .child(svg("mods/mttnb-desk/code.svg").size(14).flex_none().text_color(t.accent))
         .child(div().text_color(t.foreground).font_semibold().child("Coding"))
         .child(div().id("desk-folder").flex_1().truncate().text_color(t.dim)
-          .when(Boolean(place), (el) => el.tooltip(tildify(folderOf(place))).child(shortPath(folderOf(place)))));
+          .when(Boolean(place), (el) => el.tooltip(shownFolder(place)).child(shortPath(shownFolder(place)))));
     }
     // Same program twice: "Claude Code", "Claude Code 2".
     const seen = {};
@@ -501,25 +553,30 @@ export default class MttnbDesk extends View {
       .when(status === "blocked" || status === "done", (el) => el.child(div().size(6).flex_none().rounded(3).bg(t[status])));
   }
 
-  renderPicker() {
+  renderPicker(cx) {
     const t = theme();
     const place = shownPlace();
-    const space = place?.space;
+    const machine = place?.space.machine ?? null;
+    if (this.agentRequest?.machine !== machine) this.loadAgents(cx, machine);
     // Ctrl+Shift+A, or arrowing left from the leftmost pane, with no desk: the picker takes the keyboard.
     const pick = shared(PICK);
     if (pick !== this.pick) { this.pick = pick; this.handle.focus(); }
     const list = this.agents ?? [];
     const ready = list.filter((a) => a.installed);
     const missing = list.filter((a) => !a.installed);
-    const remote = Boolean(space?.machine);
     const running = place ? desksOf(place.tab.id).length : 0;
-    const dir = place ? shortPath(folderOf(place), 48) : "~";
+    const dir = place ? shortPath(shownFolder(place), 48) : "~";
+    const destination = machine ? `${dir} on ${machine}` : dir;
+    const launch = (a, cx) => {
+      if (!place || shownPlace()?.tab.id !== place.tab.id || this.agentRequest?.machine !== machine || !this.agents?.includes(a)) return;
+      cx.spawn(async (cx) => { await startDesk(place, a); cx.notify(); });
+    };
     const row = (a, i) => {
-      const on = a.installed && !remote;
+      const on = a.installed && Boolean(place);
       return h_flex().id(`agent-${a.key}`).h(46).px(10).gap(11).flex_none().items_center().rounded(8)
         .border(1).border_color(t.border).bg(t.surface)
         .when(on, (el) => el.hover((s) => s.bg(t.selected).border_color(t.accent))
-          .on_click((_e, cx) => cx.spawn(async (cx) => { await startDesk(place, a); cx.notify(); })))
+          .on_click((_e, cx) => launch(a, cx)))
         .when(!on, (el) => el.opacity(0.5))
         .child(programIcon(a, 26, t))
         .child(v_flex().flex_1().min_w(0).gap(1)
@@ -546,7 +603,7 @@ export default class MttnbDesk extends View {
       .on_key_down((e, cx) => {
         if (e.modifiers.control || e.modifiers.platform || e.modifiers.alt) return;
         const agent = /^[1-9]$/.test(e.key) ? ready[Number(e.key) - 1] : null;
-        if (agent) cx.spawn(async (cx) => { await startDesk(place, agent); cx.notify(); });
+        if (agent) launch(agent, cx);
       })
       .child(v_flex().id("picker-scroll").flex_1().min_h(0).overflow_y_scrollbar().px(18).py(18).gap(6)
         .child(h_flex().gap(10).items_center().pb(4)
@@ -554,10 +611,10 @@ export default class MttnbDesk extends View {
           .child(v_flex().gap(2)
             .child(div().text_size(15).font_semibold().text_color(t.foreground).child(running ? "Start another agent" : "Pick an agent to start coding"))
             .child(div().text_size(11.5).text_color(t.dim)
-              .child(remote ? "This space is on another machine: the Coding column only works on this computer for now."
-                : running ? `${running} running in this tab: use the tabs above to switch back. A new one also starts in ${dir}.`
-                : `Starts in ${dir}, in this tab. Terminals stay on the right.`))))
-        .when(this.agents === null, (el) => el.child(div().py(8).text_size(12).text_color(t.dim).child(this.failed ? "Couldn't read the agent list" : "Looking for installed agents…")))
+              .child(running ? `${running} running in this tab: use the tabs above to switch back. A new one also starts in ${destination}.`
+                : `Starts in ${destination}, in this tab. Terminals stay on the right.`))))
+        .when(this.agents === null, (el) => el.child(div().py(8).text_size(12).text_color(t.dim)
+          .child(this.failed ? `Couldn't read the agent list: ${this.failed}` : "Looking for installed agents…")))
         .when(ready.length > 0, (el) => el.child(section(`Installed · ${ready.length}`)).children(ready.map(row)))
         .when(missing.length > 0, (el) => el.child(fold).when(open, (el) => el.children(missing.map((a) => row(a, 99))))))
       .child(h_flex().h(30).px(18).gap(14).flex_none().items_center().border_t(1).border_color(t.border)
