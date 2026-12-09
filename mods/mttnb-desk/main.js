@@ -24,6 +24,7 @@ import {
 const FOCUS = "mttnb.desk.focus"; // shared: the desk address to put the keyboard in once its block shows
 const PICK = "mttnb.desk.pick";   // shared: bumped to put the keyboard in the picker
 const CHOSEN = "mttnb.desk.chosen"; // shared: { tab id: desk address | "picker" }, what each tab's column shows
+const ORDER = "mttnb.desk.order";   // shared: { tab id: [desk address] }, the header's tab order after a drag
 
 function findNode(node, id) {
   if (!node || typeof node !== "object") return null;
@@ -58,9 +59,22 @@ function tabOfDesk(t) {
   return spaces().find((s) => s.id === deskId(t, "space"))?.tabs?.[0]?.id ?? null;
 }
 
-// A tab's live desk agents, oldest first.
+// A tab's live desk agents in the header's order: as dragged, then the rest oldest first.
 function desksOf(tabId) {
-  return terminals().filter((t) => isDesk(t) && tabOfDesk(t) === tabId);
+  const order = (shared(ORDER) ?? {})[tabId] ?? [];
+  const rank = (d) => { const i = order.indexOf(d.address); return i < 0 ? order.length : i; };
+  return terminals().filter((t) => isDesk(t) && tabOfDesk(t) === tabId).sort((a, b) => rank(a) - rank(b));
+}
+
+// Moves desk `from` to where desk `to` is in the tab's header (after it when dragged
+// rightwards, before it when leftwards). Ended desks drop out of the saved order.
+function moveDesk(tabId, from, to) {
+  const list = desksOf(tabId).map((d) => d.address);
+  const i = list.indexOf(from), j = list.indexOf(to);
+  if (i < 0 || j < 0 || i === j) return;
+  list.splice(i, 1);
+  list.splice(j, 0, from);
+  setShared(ORDER, { ...(shared(ORDER) ?? {}), [tabId]: list });
 }
 
 // The desk the tab's column shows: the chosen one while it lives, else the first;
@@ -506,18 +520,46 @@ export default class MttnbDesk extends View {
         .child(div().id("desk-folder").flex_1().truncate().text_color(t.dim)
           .when(Boolean(place), (el) => el.tooltip(shownFolder(place)).child(shortPath(shownFolder(place)))));
     }
-    // Same program twice: "Claude Code", "Claude Code 2".
+    // Same program twice: "Claude Code", "Claude Code 2", numbered in the order they
+    // started, so dragging a tab doesn't rename it.
     const seen = {};
-    const labels = desks.map((d) => {
+    const all = terminals();
+    const labels = new Map();
+    for (const d of [...desks].sort((a, b) => all.indexOf(a) - all.indexOf(b))) {
       const name = (agents().find((a) => a.address === d.address)?.program ?? d.program)?.name ?? "agent";
       seen[name] = (seen[name] ?? 0) + 1;
-      return seen[name] > 1 ? `${name} ${seen[name]}` : name;
-    });
+      labels.set(d, seen[name] > 1 ? `${name} ${seen[name]}` : name);
+    }
     const picking = !desk;
     const confirming = Date.now() - this.confirmEnd < 3000;
+    const drag = this.drag?.tab === place.tab.id ? this.drag : null;
+    const endDrag = (cx) => {
+      if (!this.drag) return;
+      const { tab, from, over, moved } = this.drag;
+      this.drag = null;
+      if (moved) {
+        this.dragged = true; // the release ends a drag: it isn't also a click on the tab
+        if (over && over !== from) moveDesk(tab, from, over);
+      }
+      cx.notify();
+    };
     return bar
       .child(h_flex().id("desk-tabs").flex_1().min_w(0).h_full().gap(3).items_center().overflow_x_scrollbar()
-        .children(desks.map((d, i) => this.deskTab(place, d, labels[i], d === desk, t))))
+        // A press on a tab starts a drag once the pointer moves 4px; released over another
+        // tab, it moves there. Released anywhere else, nothing moves.
+        .on_window_mouse_move((e, cx) => {
+          if (!this.drag) return;
+          const p = e.local_position, b = e.bounds;
+          const inside = p.x >= 0 && p.y >= 0 && p.x <= b.width && p.y <= b.height;
+          const moved = this.drag.moved || Math.abs(e.position.x - this.drag.x) > 4;
+          const over = inside ? this.drag.over : null;
+          if (moved !== this.drag.moved || over !== this.drag.over) {
+            this.drag = { ...this.drag, moved, over };
+            cx.notify();
+          }
+        })
+        .on_window_mouse_up("left", (_e, cx) => endDrag(cx))
+        .children(desks.map((d, i) => this.deskTab(place, d, labels.get(d), d === desk, t, drag, i, desks))))
       .child(h_flex().id("desk-new").size(24).flex_none().items_center().justify_center().rounded(6)
         .bg(picking ? t.selected : t.chrome).text_color(picking ? t.foreground : t.dim)
         .hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -538,15 +580,35 @@ export default class MttnbDesk extends View {
         .child(confirming ? "Click again to end" : "End")));
   }
 
-  // One desk agent in the header: its status, icon and name; a click shows it.
-  deskTab(place, d, label, on, t) {
+  // One desk agent in the header: its status, icon and name; a click shows it, a drag
+  // moves it among the tab's others (`drag`: the drag in this tab, else null).
+  deskTab(place, d, label, on, t, drag, i, desks) {
     const info = agents().find((a) => a.address === d.address);
     const program = info?.program ?? d.program;
     const status = info?.status ?? d.status;
-    return h_flex().id(`desk-tab-${d.address}`).h(26).px(8).gap(6).flex_none().items_center().rounded(6)
+    const lifted = drag?.moved && drag.from === d.address;
+    const target = drag?.moved && drag.over === d.address && drag.from !== d.address;
+    const from = drag ? desks.findIndex((x) => x.address === drag.from) : -1;
+    return h_flex().relative().id(`desk-tab-${d.address}`).h(26).px(8).gap(6).flex_none().items_center().rounded(6)
       .border(1).border_color(on ? t.border : t.chrome).bg(on ? t.raised : t.chrome)
       .text_color(on ? t.foreground : t.muted).hover((s) => s.bg(t.hover))
-      .on_click(() => this.focusDesk(place, d))
+      .when(Boolean(lifted), (el) => el.opacity(0.5))
+      .when(Boolean(drag?.moved), (el) => el.cursor_grabbing())
+      // Where it lands: the right edge when dragged rightwards, else the left.
+      .when(Boolean(target), (el) => el.child(div().absolute().top(2).bottom(2).w(2).rounded(1).bg(t.accent)
+        .when(from < i, (line) => line.right(-3))
+        .when(from > i, (line) => line.left(-3))))
+      .on_mouse_down("left", (e, cx) => {
+        this.dragged = false;
+        this.drag = { tab: place.tab.id, from: d.address, over: d.address, x: e.position.x, moved: false };
+        cx.notify();
+      })
+      .on_mouse_move((_e, cx) => {
+        if (this.drag?.tab !== place.tab.id || this.drag.over === d.address) return;
+        this.drag = { ...this.drag, over: d.address };
+        cx.notify();
+      })
+      .on_click(() => { if (!this.dragged) this.focusDesk(place, d); })
       .when(Boolean(program), (el) => el.child(programIcon(program, 15, t)))
       .child(div().max_w(150).truncate().child(label))
       .when(status === "working", (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(11).flex_none().text_color(t.working).spin(900)))
