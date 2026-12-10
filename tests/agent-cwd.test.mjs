@@ -243,7 +243,7 @@ test('picker availability follows the selected machine and stale hotkeys or repl
 });
 
 function spacesFixture(f) {
-  const mod = load('mttnb-spaces', { ...f.bindings, machines: () => [], window: () => ({ active: false }), console }, ['Spaces', 'folder', 'CWD_OF']);
+  const mod = load('mttnb-spaces', { ...f.bindings, machines: () => [], terminals: () => f.terminals ?? [], window: () => ({ active: false }), console }, ['Spaces', 'folder', 'CWD_OF']);
   const view = Object.assign(Object.create(mod.Spaces.prototype), {
     asked: new Map(), git: {}, at: {}, shells: {}, busy: {}, ready: {},
   });
@@ -347,4 +347,38 @@ test('spaces report lookup failure once per observed state without retrying', as
   await s.poll();
   await s.poll();
   assert.equal(reads, 1);
+});
+
+test('a saved root folder dropped by the sidebar\'s own rewrite does not leave the terminal unresolved', async () => {
+  const f = fixture({ shell: true }, '/saved');
+  f.ps.push({ pane: 'pane2', terminal: 't2', tab: 'other', program: { shell: true }, cwd: '/elsewhere' });
+  f.setRoot('/other-root'); // pane2's; pane's own read is held back below
+  const waiting = [];
+  const original = f.bindings.exec;
+  f.bindings.exec = async (...args) => args[0] === 'sh' && !waiting.length ? new Promise(resolve => waiting.push(resolve)) : original(...args);
+  const s = spacesFixture(f);
+  const pending = [];
+  const cx = { spawn: task => pending.push(task(cx)), notify() {} };
+  s.view.askShells([f.space], f.ps, cx);
+  for (let i = 0; i < 5; i++) await setImmediate();
+  s.view.due(Date.now(), [f.space], f.ps); // writes shells with pane2 only: the saved entry for pane is gone
+  assert.equal(f.state['mttnb-spaces.shells'].pane, undefined);
+  waiting[0]({ code: 0, stdout: '/cd-here' });
+  await Promise.all(pending);
+  s.view.due(Date.now(), [f.space], f.ps);
+  assert.equal(JSON.parse(f.state['mttnb-spaces.places'].space)[1], '/cd-here');
+});
+
+test('a Coding column agent finishing its turn reads its space\'s git again', async () => {
+  const f = fixture();
+  const desk = { address: 'd1', state: 'live', status: 'working', labels: { 'mttnb.role': 'desk', 'mttnb.space': 'space', 'mttnb.tab': 'tab' } };
+  f.terminals = [desk];
+  const s = spacesFixture(f);
+  await s.poll();
+  const key = JSON.stringify([null, '/project']);
+  s.view.git[key] = { repo: JSON.stringify([null, '/project/.git']) };
+  assert.equal(s.view.due(Date.now(), [f.space], f.ps).has(key), false);
+  desk.status = 'idle';
+  assert.equal(s.view.due(Date.now(), [f.space], f.ps).has(key), true);
+  assert.equal(s.view.due(Date.now(), [f.space], f.ps).has(key), false);
 });

@@ -113,7 +113,7 @@ export default class Spaces extends View {
     this.checked = {}; // where() -> when it was last looked at
     this.unsure = new Set(); // where()s git couldn't answer for (a machine away)
     this.pending = new Set(); // where()s to look at next
-    this.busy = {}; // pane -> an agent working or a program in front of its shell
+    this.busy = {}; // pane or desk terminal -> an agent working or a program in front of its shell
     this.asked = new Map(); // terminal -> last observed cwd/program, queried again when it changes
     this.ready = {}; // machine -> its layout was readable at the last look
     this.at = {}; // space -> its where() at the last look
@@ -224,7 +224,9 @@ export default class Spaces extends View {
           if (r.code !== 0 || !r.stdout.trim()) throw new Error(r.stderr || "Could not read terminal root folder");
           if (this.asked.get(p.terminal) === observed) {
             const current = (shared("mttnb-spaces.shells") ?? {})[p.pane];
-            shellAt[p.terminal] = current !== published ? current : r.stdout.trim();
+            // A desk launch that read it meanwhile wins; an entry this list's own rewrite
+            // dropped (current gone) is no newer read, and would leave the terminal unresolved.
+            shellAt[p.terminal] = current && current !== published ? current : r.stdout.trim();
           }
         } catch (e) {
           console.log(`mttnb-spaces: could not read ${p.terminal} root folder: ${e}`);
@@ -263,6 +265,13 @@ export default class Spaces extends View {
       if (!p.terminal || !spaceOf[p.tab]) continue;
       busy[p.pane] = p.status === "working" || !(p.program?.shell || p.program?.agent);
       if (this.busy[p.pane] && !busy[p.pane]) this.sameRepo(at[spaceOf[p.tab].id], keys).forEach((k) => due.add(k));
+    }
+    // Coding column agents have no pane: their turn ending is their terminal leaving working.
+    for (const k of terminals()) {
+      if (k.labels?.["mttnb.role"] !== "desk") continue;
+      const s = sp.find((x) => x.id === deskSpace(k));
+      busy[k.address] = k.state === "live" && k.status === "working";
+      if (s && this.busy[k.address] && !busy[k.address]) this.sameRepo(at[s.id], keys).forEach((key) => due.add(key));
     }
     this.busy = busy;
     for (const m of machines()) {
